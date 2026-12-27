@@ -48,13 +48,13 @@ brain-mri/
   no_tumor/
 ```
 
-Use JPG or PNG images and provide at least two images per class. In **Model training**, enter the dataset folder path and start training. The default uses pretrained ResNet-18 transfer learning, mild training-only image augmentation, and a deterministic stratified validation split drawn only from the training partition. The official test partition is evaluated once after checkpoint selection and is not used to tune epochs. The service cannot infer patient identity, so prepare datasets with patient-level separation before training to prevent leakage. Evaluation reports include macro metrics, per-class precision/recall/F1, support counts, and a confusion matrix. Model checkpoints and metrics are written under `backend/artifacts/`.
+Use JPG or PNG images and provide at least two images per class. In **Model training**, enter the dataset folder path and start training. The default uses pretrained ResNet-18 transfer learning, up to 1,500 training images per class, mild training-only image augmentation, and a deterministic stratified validation split drawn only from the training partition. The per-class cap can be changed in the training screen; the official test partition is evaluated once after checkpoint selection and is not used to tune epochs. The service cannot infer patient identity, so prepare datasets with patient-level separation before training to prevent leakage. Evaluation reports include macro metrics, per-class precision/recall/F1, support counts, and a confusion matrix. Model checkpoints and metrics are written under `backend/artifacts/`.
 
 The compact grayscale CNN remains available for quick experiments. ResNet-18 downloads ImageNet initialization weights the first time it is selected; this is only an initialization and still requires MRI-specific training and independent validation. Inputs are resized to 160×160 for ResNet-18 and 128×128 for the compact CNN. A Grad-CAM overlay is generated during inference; it is an exploratory explanation, not a tumor segmentation.
 
 Inference returns a **research prediction** with class probabilities and an exploratory Grad-CAM overlay. It is not a diagnosis, does not rule in or rule out disease, and must not be used to guide patient care. Always use the official radiology report and qualified clinical review.
 
-The review workspace also provides a reproducible research-quality screen (contrast, sharpness, entropy, foreground coverage, and heuristic flags), a low-confidence/top-two-margin uncertainty flag, model provenance, structured sequence/laterality/artifact annotations, and a local JSON research-review export. These are engineering and research aids, not clinical image-quality or uncertainty determinations.
+The review workspace also provides a reproducible research-quality screen (contrast, sharpness, entropy, foreground coverage, and heuristic flags), a low-confidence/top-two-margin uncertainty flag, model provenance, structured sequence/laterality/artifact annotations, and a local JSON research-review export. Educational guidance describes possible causes, treatment context, precautions, and why individual impact or danger cannot be assessed from the model output. These are engineering and research aids, not clinical image-quality or uncertainty determinations.
 
 It also runs a research robustness stress test across mild intensity perturbations and reports prediction agreement. This is a reproducibility signal, not clinical validation; a model that changes under small perturbations should be treated as requiring further research review.
 
@@ -76,7 +76,7 @@ The **Model training** screen also records the supplied [Kaggle Brain Tumor MRI 
 
 - Uploaded image bytes are processed in memory and are not written to disk by the API.
 - The local SQLite database stores only filenames, timestamps and preview status. Filenames can contain identifying information; use anonymized names.
-- The application has no authentication or multi-user access controls. Keep the API bound to localhost.
+- The application has no end-user authentication or multi-user access controls. Public deployments block administrator mutations unless `ADMIN_TOKEN` is configured; keep the API bound to localhost for unrestricted local research use.
 - The included CNN is a training example, not a clinically validated model. Performance depends on dataset quality, labeling, acquisition protocols and independent external validation.
 - Single-frame MR DICOM, JPG and PNG are supported. Multi-frame DICOM, series/3D volumes, PACS, segmentation, calibration, audit trails and clinical-system integration are not implemented. Some compressed DICOM transfer syntaxes may require optional pydicom decoding plugins.
 

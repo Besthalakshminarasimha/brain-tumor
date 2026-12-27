@@ -8,12 +8,13 @@ import sqlite3
 import threading
 import uuid
 import os
+import hmac
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import numpy as np
@@ -33,6 +34,8 @@ METADATA_PATH = ARTIFACTS_DIR / "metadata.json"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 8192
 MAX_IMAGE_PIXELS = 40_000_000
+PUBLIC_API = os.environ.get("PUBLIC_API", "").strip() == "1"
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
 
 app = FastAPI(title="Neuro Imaging Lab API", version="0.1.0")
 allowed_origins = [
@@ -145,6 +148,16 @@ def audit(event_type: str, filename: str | None, role: str) -> None:
         connection.commit()
 
 
+def require_sensitive_access(request: Request, admin_token: str | None = None) -> None:
+    client_host = request.client.host if request.client else ""
+    if not PUBLIC_API and client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        return
+    if not ADMIN_TOKEN:
+        raise HTTPException(status_code=403, detail="This operation is disabled on the public API.")
+    if not admin_token or not hmac.compare_digest(admin_token, ADMIN_TOKEN):
+        raise HTTPException(status_code=403, detail="Administrator authentication is required.")
+
+
 def image_from_bytes(contents: bytes) -> Image.Image:
     try:
         image = Image.open(io.BytesIO(contents))
@@ -241,7 +254,7 @@ def research_robustness_check(image: Image.Image, model_path: Path, metadata_pat
     }
 
 
-async def read_scan_upload(file: UploadFile) -> tuple[Image.Image, dict[str, Any]]:
+async def read_scan_upload(file: UploadFile, slice_index: int | None = None) -> tuple[Image.Image, dict[str, Any]]:
     filename_suffix = Path(file.filename or "").suffix.lower()
     is_nifti = filename_suffix == ".nii" or str(file.filename or "").lower().endswith(".nii.gz")
     is_dicom = file.content_type in {"application/dicom", "application/dicom+json"} or filename_suffix in {".dcm", ".dicom", ".ima"}
@@ -308,9 +321,12 @@ async def read_scan_upload(file: UploadFile) -> tuple[Image.Image, dict[str, Any
         if volume.ndim not in {2, 3} or not np.isfinite(volume).any():
             raise HTTPException(status_code=422, detail="NIfTI must contain a 2D image or 3D volume.")
         if volume.ndim == 3:
-            slice_index = volume.shape[2] // 2
-            pixels = volume[:, :, slice_index]
             depth = volume.shape[2]
+            if slice_index is None:
+                slice_index = depth // 2
+            if slice_index < 0 or slice_index >= depth:
+                raise HTTPException(status_code=422, detail=f"NIfTI slice index must be between 0 and {depth - 1}.")
+            pixels = volume[:, :, slice_index]
         else:
             slice_index = 0
             pixels = volume
@@ -378,7 +394,7 @@ class TrainRequest(BaseModel):
     dataset_path: str = Field(min_length=1, max_length=1024)
     epochs: int = Field(default=10, ge=5, le=50)
     architecture: Literal["compact_cnn", "resnet18_transfer"] = "resnet18_transfer"
-    max_train_samples_per_class: int = Field(default=500, ge=1, le=10000)
+    max_train_samples_per_class: int = Field(default=1500, ge=1, le=10000)
 
 
 @app.get("/api/status")
@@ -409,7 +425,8 @@ def research_dataset_status() -> dict[str, Any]:
 
 
 @app.post("/api/dataset/prepare", status_code=202)
-def start_dataset_preparation() -> JSONResponse:
+def start_dataset_preparation(request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> JSONResponse:
+    require_sensitive_access(request, x_admin_token)
     with training_lock:
         if training_state["running"] or dataset_state["preparing"]:
             raise HTTPException(status_code=409, detail="A training or dataset preparation job is already running.")
@@ -435,7 +452,8 @@ def run_dataset_preparation() -> None:
 
 
 @app.get("/api/cases")
-def list_cases() -> list[dict[str, str]]:
+def list_cases(request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> list[dict[str, str]]:
+    require_sensitive_access(request, x_admin_token)
     with closing(connect_database()) as connection:
         rows = connection.execute(
             "SELECT id, filename, created_at, status FROM cases ORDER BY created_at DESC LIMIT 100"
@@ -444,7 +462,8 @@ def list_cases() -> list[dict[str, str]]:
 
 
 @app.post("/api/cases", status_code=201)
-def create_case(case: CaseCreate) -> dict[str, str]:
+def create_case(case: CaseCreate, request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict[str, str]:
+    require_sensitive_access(request, x_admin_token)
     filename = Path(case.filename.replace("\\", "/")).name
     record = {
         "id": uuid.uuid4().hex,
@@ -467,12 +486,12 @@ async def preprocess(
     auto_crop: bool = Form(True),
     noise_reduction: bool = Form(True),
     skull_stripping: bool = Form(False),
-    role: str = Header(default="radiologist", alias="X-User-Role"),
+    slice_index: int | None = Form(None),
 ) -> dict[str, Any]:
-    image, scan_metadata = await read_scan_upload(file)
+    image, scan_metadata = await read_scan_upload(file, slice_index)
     original_size = image.size
     processed = preprocess_image(image, auto_crop, noise_reduction, skull_stripping)
-    audit("preprocess", file.filename, role)
+    audit("preprocess", file.filename, "radiologist")
     steps = ["grayscale"]
     if noise_reduction:
         steps.append("median_denoise")
@@ -509,7 +528,8 @@ def get_metrics() -> dict[str, Any]:
 
 
 @app.post("/api/train", status_code=202)
-def start_training(request: TrainRequest) -> JSONResponse:
+def start_training(request: TrainRequest, http_request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> JSONResponse:
+    require_sensitive_access(http_request, x_admin_token)
     if not ml_dependencies_ready():
         raise HTTPException(
             status_code=503,
@@ -562,12 +582,12 @@ def run_training(dataset_path: Path, epochs: int, architecture: str, max_train_s
 
 
 @app.post("/api/analyze")
-async def analyze(file: UploadFile = File(...), role: str = Header(default="radiologist", alias="X-User-Role")) -> dict[str, Any]:
+async def analyze(file: UploadFile = File(...)) -> dict[str, Any]:
     if model_metadata() is None:
         raise HTTPException(status_code=503, detail="No trained model is available. Train and validate a model first.")
     image, scan_metadata = await read_scan_upload(file)
     processed = preprocess_image(image)
-    audit("analysis", file.filename, role)
+    audit("analysis", file.filename, "radiologist")
     try:
         from .modeling import predict
 
@@ -609,9 +629,8 @@ async def analyze(file: UploadFile = File(...), role: str = Header(default="radi
 
 
 @app.get("/api/audit")
-def list_audit_events(role: str = Header(default="radiologist", alias="X-User-Role")) -> list[dict[str, str | None]]:
-    if role != "admin":
-        raise HTTPException(status_code=403, detail="Audit logs are restricted to administrators.")
+def list_audit_events(request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> list[dict[str, str | None]]:
+    require_sensitive_access(request, x_admin_token)
     with closing(connect_database()) as connection:
         rows = connection.execute(
             "SELECT event_type, filename, role, created_at FROM audit_events ORDER BY created_at DESC LIMIT 100"

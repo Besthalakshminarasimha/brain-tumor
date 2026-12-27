@@ -11,7 +11,7 @@ from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.filewriter import dcmwrite
 from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
 
-from backend.main import app
+from backend.main import TrainRequest, app
 from backend.modeling import (
     expected_calibration_error,
     fit_temperature,
@@ -20,7 +20,7 @@ from backend.modeling import (
     select_training_indices,
     split_training_indices,
 )
-from backend.prepare_dataset import export_split
+from backend.prepare_dataset import export_split, prepared_dataset_is_valid
 
 
 class ApiTests(unittest.TestCase):
@@ -71,6 +71,11 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(selected, repeated)
         self.assertEqual(class_counts, {0: 3, 1: 3, 2: 3})
         self.assertEqual(len(select_training_indices(samples, max_samples_per_class=20)), len(samples))
+
+    def test_training_request_defaults_to_larger_balanced_sample_cap(self):
+        request = TrainRequest(dataset_path="dataset")
+
+        self.assertEqual(request.max_train_samples_per_class, 1500)
 
     def test_research_dataset_sources_include_supplied_references(self):
         response = self.client.get("/api/datasets/research")
@@ -254,6 +259,36 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 422)
 
+    def test_sensitive_public_mutations_require_admin_token(self):
+        with patch("backend.main.PUBLIC_API", True), patch("backend.main.ADMIN_TOKEN", "test-admin-token"):
+            audit_response = self.client.get("/api/audit")
+            cases_response = self.client.post("/api/cases", json={"filename": "scan.png"})
+            prepare_response = self.client.post("/api/dataset/prepare")
+            train_response = self.client.post(
+                "/api/train",
+                json={"dataset_path": "unused", "epochs": 10},
+            )
+
+        self.assertEqual(audit_response.status_code, 403)
+        self.assertEqual(cases_response.status_code, 403)
+        self.assertEqual(prepare_response.status_code, 403)
+        self.assertEqual(train_response.status_code, 403)
+
+    def test_public_admin_operations_accept_matching_token(self):
+        with patch("backend.main.PUBLIC_API", True), patch("backend.main.ADMIN_TOKEN", "test-admin-token"):
+            audit_response = self.client.get(
+                "/api/audit",
+                headers={"X-Admin-Token": "test-admin-token"},
+            )
+            cases_response = self.client.post(
+                "/api/cases",
+                json={"filename": "scan.png"},
+                headers={"X-Admin-Token": "test-admin-token"},
+            )
+
+        self.assertEqual(audit_response.status_code, 200)
+        self.assertEqual(cases_response.status_code, 201)
+
     def test_training_reports_missing_ml_dependencies_before_starting(self):
         dataset_path = Path(self.temporary_directory.name) / "dataset"
         (dataset_path / "class_a").mkdir(parents=True)
@@ -281,6 +316,108 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(sum(test_counts.values()), 2)
         self.assertTrue((output_path / "train" / "no_tumor" / "train_00002.png").is_file())
         self.assertTrue((output_path / "test" / "meningioma" / "test_00001.png").is_file())
+
+    def test_dataset_export_removes_stale_png_files_after_resume(self):
+        output_path = Path(self.temporary_directory.name) / "dataset"
+        stale_path = output_path / "train" / "glioma" / "train_00009.png"
+        stale_path.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 8), "red").save(stale_path)
+
+        counts = export_split(
+            [{"image": Image.new("RGB", (8, 8), "blue"), "label": 0}],
+            "train",
+            output_path,
+        )
+
+        self.assertEqual(counts["glioma"], 1)
+        self.assertFalse(stale_path.exists())
+        self.assertEqual(list((output_path / "train" / "glioma").glob("*.png"))[0].name, "train_00000.png")
+
+    def test_prepared_dataset_cache_checks_counts_and_image_integrity(self):
+        output_path = Path(self.temporary_directory.name) / "dataset"
+        counts = {name: 1 for name in ("glioma", "meningioma", "no_tumor", "pituitary")}
+        for split in ("train", "test"):
+            for class_name in counts:
+                image_path = output_path / split / class_name / f"{split}_00000.png"
+                image_path.parent.mkdir(parents=True)
+                Image.new("L", (8, 8), 128).save(image_path)
+        metadata = {
+            "dataset_id": "Dharamanand/BrainTumorMRI",
+            "split_counts": {"train": counts, "test": counts},
+            "image_count": 8,
+        }
+
+        self.assertTrue(prepared_dataset_is_valid(output_path, metadata))
+        (output_path / "train" / "glioma" / "train_00000.png").write_bytes(b"corrupt")
+        self.assertFalse(prepared_dataset_is_valid(output_path, metadata))
+
+    def test_prepared_dataset_cache_rejects_malformed_metadata_and_extra_images(self):
+        output_path = Path(self.temporary_directory.name) / "dataset"
+        counts = {name: 1 for name in ("glioma", "meningioma", "no_tumor", "pituitary")}
+        for split in ("train", "test"):
+            for class_name in counts:
+                image_path = output_path / split / class_name / f"{split}_00000.png"
+                image_path.parent.mkdir(parents=True)
+                Image.new("L", (8, 8), 128).save(image_path)
+        metadata = {
+            "dataset_id": "Dharamanand/BrainTumorMRI",
+            "split_counts": {"train": counts, "test": counts},
+            "image_count": 8,
+        }
+
+        self.assertFalse(prepared_dataset_is_valid(output_path, {**metadata, "image_count": True}))
+        self.assertFalse(
+            prepared_dataset_is_valid(
+                output_path,
+                {**metadata, "split_counts": {"train": counts, "test": {}}},
+            )
+        )
+
+        extra_path = output_path / "train" / "glioma" / "train_00001.png"
+        Image.new("L", (8, 8), 128).save(extra_path)
+        self.assertFalse(prepared_dataset_is_valid(output_path, metadata))
+
+    def test_prepared_dataset_cache_rejects_schema_or_source_mismatch(self):
+        output_path = Path(self.temporary_directory.name) / "dataset"
+        counts = {name: 1 for name in ("glioma", "meningioma", "no_tumor", "pituitary")}
+        for split in ("train", "test"):
+            for class_name in counts:
+                image_path = output_path / split / class_name / f"{split}_00000.png"
+                image_path.parent.mkdir(parents=True)
+                Image.new("L", (8, 8), 128).save(image_path)
+        metadata = {
+            "dataset_id": "Dharamanand/BrainTumorMRI",
+            "cache_schema_version": 2,
+            "source_url": "https://huggingface.co/datasets/Dharamanand/BrainTumorMRI",
+            "license": "CC0-1.0",
+            "classes": ["glioma", "meningioma", "no_tumor", "pituitary"],
+            "split_counts": {"train": counts, "test": counts},
+            "image_count": 8,
+        }
+
+        self.assertTrue(prepared_dataset_is_valid(output_path, metadata))
+        self.assertFalse(prepared_dataset_is_valid(output_path, {**metadata, "cache_schema_version": 1}))
+        self.assertFalse(prepared_dataset_is_valid(output_path, {**metadata, "license": "other"}))
+
+    def test_dataset_export_reports_progress_and_rejects_boolean_labels(self):
+        output_path = Path(self.temporary_directory.name) / "dataset"
+        progress = []
+
+        counts = export_split(
+            [{"image": Image.new("RGB", (8, 8), "blue"), "label": 0}],
+            "train",
+            output_path,
+            lambda index, class_name: progress.append((index, class_name)),
+        )
+
+        self.assertEqual(counts["glioma"], 1)
+        self.assertEqual(progress, [(1, "glioma")])
+        with self.assertRaisesRegex(ValueError, "Invalid source record"):
+            export_split(
+                [{"image": Image.new("RGB", (8, 8), "red"), "label": True}],
+                "train",
+                output_path,
+            )
 
     def test_dataset_status_is_not_ready_without_both_complete_splits(self):
         dataset_path = Path(self.temporary_directory.name) / "dataset"

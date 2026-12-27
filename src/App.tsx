@@ -125,6 +125,12 @@ type ConditionGuidanceContent = {
   treatment: string
 }
 
+const generalConditionGuidance = {
+  impact: 'This system analyzes one 2D image and cannot measure a finding’s size, location, growth, pressure effects, or impact on daily function. Those require review of the complete MRI and clinical history.',
+  risk: 'A model label or score cannot determine how dangerous a finding is or how urgently it needs care. Risk depends on a confirmed diagnosis, location, size, growth, symptoms, and other clinical findings.',
+  precautions: 'Use the official radiology report and your clinician’s advice. Keep planned follow-up, share new or worsening symptoms with a clinician, and do not start, stop, or change treatment based on this model output.',
+}
+
 const conditionGuidance: Record<string, ConditionGuidanceContent> = {
   glioma: {
     meaning: 'Glioma is a broad group of tumors that begin in glial cells. This model cannot confirm a tumor or identify subtype, grade, molecular markers, size, or location.',
@@ -170,8 +176,11 @@ function ConditionGuidance({ predictedClass }: { predictedClass: string }) {
       <div className="condition-guidance-grid">
         <div><h3>What it can mean</h3><p>{guidance.meaning}</p></div>
         <div><h3>Cause</h3><p>{guidance.cause}</p></div>
+        <div><h3>Possible impact</h3><p>{generalConditionGuidance.impact}</p></div>
+        <div><h3>How dangerous is it?</h3><p>{generalConditionGuidance.risk}</p></div>
         <div><h3>What to do next</h3><p>{guidance.nextSteps}</p></div>
         <div><h3>Treatment and cure</h3><p>{guidance.treatment}</p></div>
+        <div><h3>Precautions</h3><p>{generalConditionGuidance.precautions}</p></div>
       </div>
       <div className="urgent-care-note"><AlertCircle size={16} /><p><strong>Seek emergency care now</strong> for a first seizure, sudden severe headache, new weakness or numbness, sudden speech or vision problems, confusion, or loss of consciousness.</p></div>
       <p className="condition-guidance-sources">Patient information: <a href={adultCnsSource} target="_blank" rel="noreferrer">National Cancer Institute: adult CNS tumors</a>{predictedClass === 'pituitary' && <> · <a href={pituitarySource} target="_blank" rel="noreferrer">NCI: pituitary tumors</a></>}</p>
@@ -203,7 +212,7 @@ function App() {
   const [rotation, setRotation] = useState(0)
   const [datasetPath, setDatasetPath] = useState('')
   const [epochs, setEpochs] = useState(10)
-  const [maxTrainSamplesPerClass, setMaxTrainSamplesPerClass] = useState(500)
+  const [maxTrainSamplesPerClass, setMaxTrainSamplesPerClass] = useState(1500)
   const [architecture, setArchitecture] = useState<'compact_cnn' | 'resnet18_transfer'>('resnet18_transfer')
   const [studyId, setStudyId] = useState('')
   const [sequence, setSequence] = useState('Unknown')
@@ -282,11 +291,12 @@ function App() {
       body.append('auto_crop', String(autoCrop))
       body.append('noise_reduction', String(noiseReduction))
       body.append('skull_stripping', String(skullStripping))
-      const response = await fetch(apiUrl('/api/preprocess'), { method: 'POST', body, headers: { 'X-User-Role': role } })
+      const response = await fetch(apiUrl('/api/preprocess'), { method: 'POST', body })
       if (response.ok) {
         const result = await response.json() as { preview_data_url: string; scan_metadata: ScanMetadata; quality_metrics?: AnalysisResult['quality_metrics'] }
         setPreviewUrl(result.preview_data_url)
         setScanMetadata(result.scan_metadata)
+        setSliceIndex(result.scan_metadata.slice_index ?? 0)
       }
       const caseResponse = await fetch(apiUrl('/api/cases'), {
         method: 'POST',
@@ -305,13 +315,39 @@ function App() {
     }
   }
 
+  async function changeNiftiSlice(nextIndex: number) {
+    if (!file) return
+    setSliceIndex(nextIndex)
+    setBusy(true)
+    try {
+      const body = new FormData()
+      body.append('file', file)
+      body.append('auto_crop', String(autoCrop))
+      body.append('noise_reduction', String(noiseReduction))
+      body.append('skull_stripping', String(skullStripping))
+      body.append('slice_index', String(nextIndex))
+      const response = await fetch(apiUrl('/api/preprocess'), { method: 'POST', body })
+      if (response.ok) {
+        const result = await response.json() as { preview_data_url: string; scan_metadata: ScanMetadata }
+        setPreviewUrl(result.preview_data_url)
+        setScanMetadata(result.scan_metadata)
+      } else {
+        setMessage('The requested NIfTI slice could not be loaded.')
+      }
+    } catch {
+      setMessage('Could not reach the preprocessing API.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function analyze() {
     if (!file || !status.model_ready) return
     setBusy(true)
     try {
       const body = new FormData()
       body.append('file', file)
-      const response = await fetch(apiUrl('/api/analyze'), { method: 'POST', body, headers: { 'X-User-Role': role } })
+      const response = await fetch(apiUrl('/api/analyze'), { method: 'POST', body })
       const result = await response.json() as AnalysisResult & { detail?: string }
       if (response.ok) {
         setAnalysis(result)
@@ -477,7 +513,7 @@ function App() {
                 <label><input type="checkbox" checked={autoCrop} onChange={(event) => setAutoCrop(event.target.checked)} /> Auto crop</label>
                 <label><input type="checkbox" checked={noiseReduction} onChange={(event) => setNoiseReduction(event.target.checked)} /> Noise reduction</label>
                 <label><input type="checkbox" checked={skullStripping} onChange={(event) => setSkullStripping(event.target.checked)} /> Research skull mask</label>
-                <label>Slice selector<input type="range" min="0" max={Math.max(0, (scanMetadata?.slice_count ?? 1) - 1)} value={sliceIndex} onChange={(event) => setSliceIndex(Number(event.target.value))} disabled={(scanMetadata?.slice_count ?? 1) < 2} /><span>{scanMetadata?.slice_count ? `${sliceIndex + 1} / ${scanMetadata.slice_count}` : 'Single slice'}</span></label>
+                <label>Slice selector<input type="range" min="0" max={Math.max(0, (scanMetadata?.slice_count ?? 1) - 1)} value={sliceIndex} onChange={(event) => void changeNiftiSlice(Number(event.target.value))} disabled={(scanMetadata?.slice_count ?? 1) < 2} /><span>{scanMetadata?.slice_count ? `${sliceIndex + 1} / ${scanMetadata.slice_count}` : 'Single slice'}</span></label>
               </div>
               <small className="subtle-copy">NIfTI volumes are previewed one slice at a time. Skull masking and quality metrics are engineering aids, not clinical segmentation.</small>
             </section>
@@ -554,7 +590,7 @@ function App() {
           </section>}
 
           {screen === 'training' && <>
-            <section className="panel sample-cap-panel"><div className="panel-heading"><div><h2>Training sample limit</h2><p>Set a per-class cap to keep local CPU runs practical.</p></div></div><div className="sample-cap-control"><label className="field-label" htmlFor="sample-cap">MAX TRAIN IMAGES PER CLASS</label><input id="sample-cap" type="number" min="1" max="10000" step="100" value={maxTrainSamplesPerClass} onChange={(event) => setMaxTrainSamplesPerClass(Math.min(10000, Math.max(1, Number(event.target.value) || 1)))} /><span>Official test images remain uncapped.</span></div></section>
+            <section className="panel sample-cap-panel"><div className="panel-heading"><div><h2>Training sample limit</h2><p>Default 1,500 images per class uses more of the available training data while keeping classes balanced.</p></div></div><div className="sample-cap-control"><label className="field-label" htmlFor="sample-cap">MAX TRAIN IMAGES PER CLASS</label><input id="sample-cap" type="number" min="1" max="10000" step="100" value={maxTrainSamplesPerClass} onChange={(event) => setMaxTrainSamplesPerClass(Math.min(10000, Math.max(1, Number(event.target.value) || 1)))} /><span>Official test images remain uncapped.</span></div></section>
             <section className="panel dataset-source-panel"><div className="dataset-source-icon"><HardDrive size={19} /></div><div className="dataset-source-copy"><div className="dataset-source-title"><h2>Public research dataset</h2><span>CC0-1.0</span></div><p>7,023 four-class brain MRI images from Hugging Face. Downloads to this machine; official train and test splits stay separate.</p><small>Classes: glioma, meningioma, no tumor, pituitary. Source card does not document patient-level separation.</small>{dataset.error && <strong className="dataset-error">{dataset.error}</strong>}{dataset.message && <small className="dataset-message">{dataset.message}</small>}</div><div className="dataset-source-actions">{dataset.ready ? <><span className="dataset-ready"><Check size={14} />{dataset.metadata?.image_count.toLocaleString()} images ready</span><button className="secondary-button" onClick={() => setDatasetPath(dataset.path)}>Use this dataset</button></> : <button className="primary-button" disabled={!status.api_ready || dataset.preparing || busy} onClick={() => void preparePublicDataset()}>{dataset.preparing ? <LoaderCircle size={15} className="spin" /> : <Download size={15} />}{dataset.preparing ? 'Preparing dataset' : 'Download and prepare'}</button>}</div></section>
             <section className="panel research-datasets-panel"><div className="panel-heading"><div><h2>Referenced MRI datasets</h2><p>Research sources reviewed for dataset selection and reporting.</p></div><Microscope size={18} className="subtle-icon" /></div><div className="research-dataset-grid">{researchDatasets.map((source) => <article className="research-dataset-card" key={source.id}><div className="research-dataset-card-heading"><div><h3>{source.name}</h3><span>{source.publisher}</span></div><a href={source.url} target="_blank" rel="noreferrer">Open source</a></div><p>{source.split_summary}{source.image_count ? ` · ${source.image_count.toLocaleString()} images` : ''}</p><div className="research-dataset-tags">{source.classes.length ? source.classes.map((item) => <span key={item}>{item.replace('_', ' ')}</span>) : <span>Verification needed</span>}<span>{source.license}</span></div><ul>{source.notes.map((note) => <li key={note}>{note}</li>)}</ul></article>)}</div></section>
             <section className="training-layout"><div className="panel training-panel"><div className="panel-heading"><div><h2>Configure training</h2><p>Dataset folders should contain one subfolder per class.</p></div><Layers3 size={18} className="subtle-icon" /></div><div className="training-content"><label className="field-label" htmlFor="dataset-path">LOCAL DATASET PATH</label><div className="path-input"><FolderOpen size={17} /><input id="dataset-path" value={datasetPath} onChange={(event) => setDatasetPath(event.target.value)} placeholder="D:\datasets\brain-mri" /><span className="path-tag">LOCAL</span></div><div className="folder-example"><code>brain-mri/</code><span>→</span><code>glioma/</code><code>meningioma/</code><code>no_tumor/</code><span>...</span></div><div className="field-label epoch-label">TRAINING EPOCHS</div><div className="epoch-setting"><input type="range" min="5" max="50" step="5" value={epochs} onChange={(event) => setEpochs(Number(event.target.value))} /><strong>{epochs}</strong><span>epochs</span></div><div className="training-note"><AlertCircle size={16} /><span>Training runs locally and can take several minutes. Use a labeled dataset with patient-level separation to prevent data leakage.</span></div><button className="primary-button training-submit" disabled={!datasetPath.trim() || busy || status.training || dataset.preparing} onClick={() => void startTraining()}>{busy || status.training ? <LoaderCircle size={16} className="spin" /> : <Activity size={16} />}{status.training ? 'Training in progress' : 'Start training'}</button>{status.training_message && <p className="training-progress">{status.training_message}</p>}</div></div><aside className="training-aside"><div className="aside-icon"><ShieldCheck size={20} /></div><h3>Model safety</h3><p>This prototype does not ship with pretrained weights. Training results are experimental and must be independently validated before any clinical use.</p><div className="aside-divider" /><div className="aside-row"><span>API</span><strong>{status.api_ready ? 'Connected' : 'Offline'}</strong></div><div className="aside-row"><span>ML runtime</span><strong>{status.ml_dependencies_ready ? 'Ready' : 'Missing'}</strong></div><div className="aside-row"><span>Model</span><strong>{status.model_ready ? 'Loaded' : 'Not loaded'}</strong></div><div className="aside-row"><span>Classes</span><strong>{status.classes.length || '—'}</strong></div></aside></section>

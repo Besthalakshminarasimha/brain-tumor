@@ -341,7 +341,7 @@ def train_model(
     epochs: int,
     architecture: str,
     update: Callable[[str], None],
-    max_samples_per_class: int = 500,
+    max_samples_per_class: int = 1500,
 ) -> dict:
     try:
         import torch

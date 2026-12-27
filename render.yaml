@@ -13,3 +13,7 @@ services:
         value: ^https://([a-z0-9-]+\.)?netlify\.app$
       - key: DISABLE_GRADCAM
         value: "1"
+      - key: PUBLIC_API
+        value: "1"
+      - key: ADMIN_TOKEN
+        generateValue: true
