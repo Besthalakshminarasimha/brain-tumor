@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, Unidentif
 from pydicom import dcmread
 from pydicom.errors import InvalidDicomError
 from pydantic import BaseModel, Field
+from backend.main import research_segmentation
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -556,17 +557,12 @@ async def analyze(file: UploadFile = File(...), role: str = Header(default="radi
             "does not rule in or rule out disease, and must not guide patient care."
         )
         result["scan_metadata"] = scan_metadata
-        result["segmentation"] = {
-            "available": False,
-            "mask_data_url": None,
-            "volume_cm3": None,
-            "reason": "No trained segmentation model is configured; classification heatmap is not a tumor contour.",
-        }
-        result["severity_grade"] = {
-            "value": None,
-            "status": "unavailable",
-            "reason": "Severity and grade require a validated clinical model and complete MRI study.",
-        }
+        result["segmentation"], result["severity_grade"] = research_segmentation(
+            image,
+            result["heatmap_data_url"],
+            result["tumor_present"],
+            scan_metadata,
+        )
         return result
     except ImportError as error:
         raise HTTPException(status_code=503, detail="Install the optional ML dependencies to run inference.") from error

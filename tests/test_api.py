@@ -1,3 +1,4 @@
+import base64
 import io
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.filewriter import dcmwrite
 from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
 
-from backend.main import TrainRequest, app
+from backend.main import TrainRequest, app, research_segmentation
 from backend.modeling import (
     expected_calibration_error,
     fit_temperature,
@@ -250,6 +251,39 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["result_type"], "research_prediction")
         self.assertIn("not a diagnosis", response.json()["disclaimer"])
+
+    def test_research_segmentation_requires_tumor_class_and_reports_grade_unavailable(self):
+        image = Image.new("L", (32, 32), 120)
+        heatmap_buffer = io.BytesIO()
+        Image.new("L", (32, 32), 255).save(heatmap_buffer, format="PNG")
+        heatmap_url = "data:image/png;base64," + base64.b64encode(heatmap_buffer.getvalue()).decode("ascii")
+
+        segmentation, grading = research_segmentation(
+            image,
+            heatmap_url,
+            True,
+            {"pixel_spacing_mm": [1.0, 1.0], "slice_thickness_mm": 1.0},
+        )
+
+        self.assertTrue(segmentation["available"])
+        self.assertIsNotNone(segmentation["mask_data_url"])
+        self.assertGreater(segmentation["area_pixels"], 0)
+        self.assertIsNotNone(segmentation["area_cm2"])
+        self.assertIsNotNone(segmentation["volume_cm3"])
+        self.assertEqual(grading["status"], "unavailable")
+        self.assertFalse(grading["proxy_used"])
+
+    def test_research_segmentation_is_disabled_when_no_tumor_is_predicted(self):
+        segmentation, grading = research_segmentation(
+            Image.new("L", (32, 32), 120),
+            "data:image/png;base64,",
+            False,
+            {},
+        )
+
+        self.assertFalse(segmentation["available"])
+        self.assertIsNone(segmentation["mask_data_url"])
+        self.assertEqual(grading["status"], "unavailable")
 
     def test_training_rejects_unknown_architecture(self):
         response = self.client.post(

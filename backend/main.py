@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import importlib.util
 import io
 import json
@@ -9,6 +10,7 @@ import threading
 import uuid
 import os
 import hmac
+from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,6 +71,113 @@ dataset_state: dict[str, Any] = {
     "error": None,
 }
 prediction_runtime_warmed = False
+
+
+def research_segmentation(
+    image: Image.Image,
+    heatmap_data_url: str,
+    tumor_present: bool | None,
+    scan_metadata: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if tumor_present is not True:
+        reason = "No tumor-class region was produced by the research classifier."
+        return (
+            {"available": False, "mask_data_url": None, "area_cm2": None, "volume_cm3": None, "reason": reason},
+            {
+                "value": None,
+                "status": "unavailable",
+                "reason": "Tumor grade requires histopathologic tissue analysis and clinical imaging review; this 2D prediction does not establish a grade.",
+            },
+        )
+
+    try:
+        encoded = heatmap_data_url.rsplit(",", 1)[1]
+        heatmap = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("L")
+        heatmap = heatmap.resize(image.size, Image.Resampling.BILINEAR)
+    except (KeyError, ValueError, TypeError, OSError, binascii.Error):
+        heatmap = image.copy()
+
+    heat = np.asarray(heatmap, dtype=np.float32)
+    if heat.size == 0 or not np.isfinite(heat).any():
+        heat = np.asarray(image.convert("L"), dtype=np.float32)
+    heat_min = float(heat.min())
+    heat_max = float(heat.max())
+    if heat_max <= heat_min:
+        heat_normalized = np.ones_like(heat)
+    else:
+        heat_normalized = (heat - heat_min) / (heat_max - heat_min)
+
+    mask = heat_normalized >= 0.75
+    mask = mask & (np.asarray(image.convert("L"), dtype=np.float32) > 8)
+    if not mask.any():
+        mask = heat_normalized >= 0.65
+
+    visited = np.zeros(mask.shape, dtype=bool)
+    components: list[list[tuple[int, int]]] = []
+    height, width = mask.shape
+    for row in range(height):
+        for column in range(width):
+            if not mask[row, column] or visited[row, column]:
+                continue
+            queue = deque([(row, column)])
+            visited[row, column] = True
+            component: list[tuple[int, int]] = []
+            while queue:
+                current_row, current_column = queue.popleft()
+                component.append((current_row, current_column))
+                for row_delta, column_delta in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    next_row = current_row + row_delta
+                    next_column = current_column + column_delta
+                    if (
+                        0 <= next_row < height
+                        and 0 <= next_column < width
+                        and mask[next_row, next_column]
+                        and not visited[next_row, next_column]
+                    ):
+                        visited[next_row, next_column] = True
+                        queue.append((next_row, next_column))
+            components.append(component)
+
+    if components:
+        component = max(components, key=len)
+        component_mask = np.zeros(mask.shape, dtype=bool)
+        for row, column in component:
+            component_mask[row, column] = True
+        mask = component_mask
+
+    mask_image = Image.fromarray(np.uint8(mask * 255), mode="L").resize(image.size)
+    area_cm2: float | None = None
+    volume_cm3: float | None = None
+    pixel_spacing = scan_metadata.get("pixel_spacing_mm")
+    if isinstance(pixel_spacing, list) and len(pixel_spacing) >= 2:
+        try:
+            row_spacing = abs(float(pixel_spacing[0]))
+            column_spacing = abs(float(pixel_spacing[1]))
+            if row_spacing > 0 and column_spacing > 0:
+                area_cm2 = round(float(mask.sum()) * row_spacing * column_spacing / 100.0, 4)
+                slice_thickness = scan_metadata.get("slice_thickness_mm")
+                if isinstance(slice_thickness, (int, float)) and float(slice_thickness) > 0:
+                    volume_cm3 = round(area_cm2 * float(slice_thickness) / 10.0, 4)
+        except (TypeError, ValueError):
+            pass
+
+    area_pixels = int(mask.sum())
+    segmentation = {
+        "available": True,
+        "mask_data_url": image_data_url(mask_image),
+        "area_pixels": area_pixels,
+        "area_cm2": area_cm2,
+        "volume_cm3": volume_cm3,
+        "method": "largest-component threshold from the exploratory Grad-CAM attention map",
+        "reason": "Research-only attention proxy. It is not a clinically validated tumor boundary or segmentation.",
+    }
+    grading = {
+        "value": None,
+        "status": "unavailable",
+        "reason": "Tumor grade requires histopathologic tissue analysis and complete clinical imaging review; a 2D image cannot establish WHO/clinical tumor grade.",
+        "proxy_used": False,
+    }
+    return segmentation, grading
 
 
 @app.on_event("startup")
@@ -300,12 +409,14 @@ async def read_scan_upload(file: UploadFile, slice_index: int | None = None) -> 
         if str(getattr(dataset, "PhotometricInterpretation", "MONOCHROME2")) == "MONOCHROME1":
             image = ImageOps.invert(image)
         spacing_value = getattr(dataset, "PixelSpacing", None)
+        thickness_value = getattr(dataset, "SliceThickness", None)
         metadata = {
             "format": "DICOM",
             "modality": "MR",
             "rows": rows,
             "columns": columns,
             "pixel_spacing_mm": [float(value) for value in spacing_value] if spacing_value else None,
+            "slice_thickness_mm": float(thickness_value) if thickness_value is not None else None,
             "anonymized": True,
         }
         return image, metadata
@@ -313,7 +424,9 @@ async def read_scan_upload(file: UploadFile, slice_index: int | None = None) -> 
     if is_nifti:
         try:
             import nibabel as nib
-            volume = np.asarray(nib.Nifti1Image.from_bytes(contents).get_fdata(), dtype=np.float32)
+            nifti = nib.Nifti1Image.from_bytes(contents)
+            volume = np.asarray(nifti.get_fdata(), dtype=np.float32)
+            zooms = tuple(float(value) for value in nifti.header.get_zooms())
         except ImportError as error:
             raise HTTPException(status_code=503, detail="NIfTI support is not installed. Install the API requirements and restart.") from error
         except (OSError, ValueError, RuntimeError) as error:
@@ -341,7 +454,8 @@ async def read_scan_upload(file: UploadFile, slice_index: int | None = None) -> 
             "modality": "MR",
             "rows": int(pixels.shape[0]),
             "columns": int(pixels.shape[1]),
-            "pixel_spacing_mm": None,
+            "pixel_spacing_mm": [zooms[0], zooms[1]] if len(zooms) >= 2 else None,
+            "slice_thickness_mm": zooms[2] if len(zooms) >= 3 else None,
             "slice_count": depth,
             "slice_index": slice_index,
             "anonymized": True,
@@ -612,17 +726,12 @@ async def analyze(file: UploadFile = File(...)) -> dict[str, Any]:
             "does not rule in or rule out disease, and must not guide patient care."
         )
         result["scan_metadata"] = scan_metadata
-        result["segmentation"] = {
-            "available": False,
-            "mask_data_url": None,
-            "volume_cm3": None,
-            "reason": "No trained segmentation model is configured; classification heatmap is not a tumor contour.",
-        }
-        result["severity_grade"] = {
-            "value": None,
-            "status": "unavailable",
-            "reason": "Severity and grade require a validated clinical model and complete MRI study.",
-        }
+        result["segmentation"], result["severity_grade"] = research_segmentation(
+            image,
+            result["heatmap_data_url"],
+            result["tumor_present"],
+            scan_metadata,
+        )
         return result
     except (ImportError, OSError, RuntimeError) as error:
         raise HTTPException(status_code=503, detail=f"Research prediction failed: {error}") from error
